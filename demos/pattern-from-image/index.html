@@ -1,0 +1,756 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pattern-from-Image · 图像→版片+缝合 重建管线沙盒</title>
+<style>
+:root {
+  --bg: #101418; --panel: #1a2026; --text: #e8edf2; --muted: #8a99a6;
+  --accent: #4da3ff; --ok: #34d399; --warn: #fbbf24; --bad: #f87171; --border: rgba(255,255,255,.08);
+  --sans: "PingFang SC", "Microsoft YaHei", sans-serif;
+  --mono: "Cascadia Code", Consolas, monospace;
+}
+* { box-sizing: border-box; margin: 0; }
+body { background: var(--bg); color: var(--text); font-family: var(--sans); overflow: hidden; height: 100vh; display: flex; flex-direction: column; }
+header { padding: 10px 18px; border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 14px; flex-wrap: wrap; background: var(--panel); }
+header h1 { font-size: 15px; font-weight: 600; }
+header .sub { font-size: 12px; color: var(--muted); }
+header .goal { font-size: 11.5px; color: var(--warn); border: 1px solid rgba(251,191,36,.3); padding: 3px 10px; border-radius: 999px; }
+main { flex: 1; display: flex; min-height: 0; }
+#pipeline-view { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+#canvases { flex: 1; display: flex; gap: 12px; padding: 14px; min-height: 0; }
+.stage-box { flex: 1; display: flex; flex-direction: column; min-width: 0; border: 1px solid var(--border); border-radius: 10px; background: var(--panel); overflow: hidden; }
+.stage-box h3 { font-size: 12px; font-family: var(--mono); color: var(--accent); padding: 8px 12px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; }
+.stage-box h3 .step-no { color: var(--muted); }
+.stage-box canvas { flex: 1; width: 100%; min-height: 0; display: block; background: #0d1117; }
+aside { width: 340px; border-left: 1px solid var(--border); background: var(--panel); overflow-y: auto; padding: 14px; flex-shrink: 0; font-size: 12.5px; }
+aside h2 { font-size: 12px; color: var(--accent); font-family: var(--mono); margin: 14px 0 8px; }
+aside h2:first-child { margin-top: 0; }
+.controls { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+button {
+  background: #222b33; color: var(--text); border: 1px solid var(--border);
+  border-radius: 6px; padding: 5px 12px; font-size: 12px; cursor: pointer; font-family: var(--sans);
+}
+button:hover { border-color: var(--accent); }
+button.primary { background: var(--accent); color: #0b1220; border: none; font-weight: 600; }
+button.primary:hover { background: #6db5ff; }
+.param { margin-bottom: 8px; }
+.param .row { display: flex; justify-content: space-between; margin-bottom: 2px; font-size: 12px; }
+.param .val { font-family: var(--mono); }
+.param input[type=range] { width: 100%; accent-color: var(--accent); }
+#log { font-family: var(--mono); font-size: 11px; line-height: 1.7; color: var(--muted); background: #0b0f13; border-radius: 8px; padding: 10px; max-height: 170px; overflow-y: auto; }
+#log .ok { color: var(--ok); } #log .warn { color: var(--warn); } #log .bad { color: var(--bad); }
+.metrics { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.metric { border: 1px solid var(--border); border-radius: 8px; padding: 10px; }
+.metric b { display: block; font-family: var(--mono); font-size: 18px; color: var(--accent); margin-bottom: 2px; }
+.metric span { font-size: 10.5px; color: var(--muted); line-height: 1.4; display: block; }
+.pipeline-steps { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
+.pstep { font-size: 10.5px; font-family: var(--mono); border: 1px solid var(--border); border-radius: 999px; padding: 3px 9px; color: var(--muted); }
+.pstep.active { border-color: var(--accent); color: var(--accent); }
+.pstep.done { border-color: var(--ok); color: var(--ok); }
+footer { padding: 6px 18px; font-size: 11px; color: var(--muted); border-top: 1px solid var(--border); background: var(--panel); font-family: var(--mono); }
+@media (max-width: 1100px) { #canvases { flex-wrap: wrap; } .stage-box { min-width: 45%; } aside { display: none; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Pattern-from-Image Sandbox</h1>
+  <span class="sub">图像 → 版片 + 缝合信息 重建管线</span>
+  <span class="goal">目标方向：多模态输入(图/3D) → panels + stitches 逆向恢复</span>
+  <div class="controls" style="margin-left:auto">
+    <select id="input-select">
+      <option value="synth-t">合成 T 恤（3 片，带真值）</option>
+      <option value="synth-skirt">合成 A 字裙（2 片，带真值）</option>
+      <option value="upload">上传图像（灰度二值化）</option>
+    </select>
+    <button id="btn-run" class="primary">▶ 运行管线</button>
+    <button id="btn-step">单步执行</button>
+    <button id="btn-reset">重置</button>
+  </div>
+</header>
+<main>
+  <div id="pipeline-view">
+    <div id="canvases">
+      <div class="stage-box">
+        <h3><span>① 输入 image</span><span class="step-no" id="info-input">—</span></h3>
+        <canvas id="c-input"></canvas>
+      </div>
+      <div class="stage-box">
+        <h3><span>② 轮廓提取 contour</span><span class="step-no" id="info-contour">—</span></h3>
+        <canvas id="c-contour"></canvas>
+      </div>
+      <div class="stage-box">
+        <h3><span>③ 边简化+规范化 simplify</span><span class="step-no" id="info-simplify">—</span></h3>
+        <canvas id="c-simplify"></canvas>
+      </div>
+      <div class="stage-box">
+        <h3><span>④ 缝合推断 stitch</span><span class="step-no" id="info-stitch">—</span></h3>
+        <canvas id="c-stitch"></canvas>
+      </div>
+    </div>
+  </div>
+  <aside>
+    <h2>PIPELINE STAGES</h2>
+    <div class="pipeline-steps" id="psteps">
+      <span class="pstep" data-s="0">binarize</span>
+      <span class="pstep" data-s="1">trace</span>
+      <span class="pstep" data-s="2">simplify</span>
+      <span class="pstep" data-s="3">canon</span>
+      <span class="pstep" data-s="4">match</span>
+      <span class="pstep" data-s="5">score</span>
+    </div>
+
+    <h2>PARAMETERS · 算法参数</h2>
+    <div class="param"><div class="row"><span>二值化阈值</span><span class="val" id="v-thresh"></span></div><input type="range" id="p-thresh" min="30" max="220" step="1"></div>
+    <div class="param"><div class="row"><span>边简化容差 (px)</span><span class="val" id="v-tol"></span></div><input type="range" id="p-tol" min="1" max="12" step="0.5"></div>
+    <div class="param"><div class="row"><span>缝合匹配阈值</span><span class="val" id="v-sim"></span></div><input type="range" id="p-sim" min="0.05" max="0.9" step="0.01"></div>
+
+    <h2>METRICS · 对比真值（合成输入）</h2>
+    <div class="metrics">
+      <div class="metric"><b id="m-panel">—</b><span>Panel Acc 版片数正确</span></div>
+      <div class="metric"><b id="m-edge">—</b><span>Edge Recall 边还原率</span></div>
+      <div class="metric"><b id="m-stitch">—</b><span>Stitch F1 缝合对 F1</span></div>
+      <div class="metric"><b id="m-geo">—</b><span>Vertex L1 边长误差 (px)</span></div>
+    </div>
+
+    <h2 style="margin-top:14px">LOG</h2>
+    <div id="log"></div>
+
+    <h2 style="margin-top:14px">ABOUT</h2>
+    <div style="font-size:11.5px; color:var(--muted); line-height:1.7">
+      本沙盒演示 Sewformer / ReWeaver 一脉的<strong style="color:var(--text)">经典 CV 逆向管线</strong>：二值化 → 边界行走 → Douglas-Peucker 边简化 → <strong style="color:var(--text)">顶点规范化</strong>（起点/方向/面板排序对齐，评测可比的前提）→ 缝合推断（长度×方向×邻近的物理打分，AutoSew 图匹配的贪心近似）。<br><br>
+      合成输入携带真值，可对比 panel acc / stitch F1（与论文同款指标族）。经典几何方法在干净合成图上可到高分，但真实图像（噪声、遮挡、弯曲）正是神经方法（Sewformer 两级 Transformer、ReWeaver 3D 缝线预测）要解决的问题——本沙盒即这些模型的 <strong style="color:var(--text)">baseline 起点</strong>：替换各阶段为学习模型，评价协议不变。
+    </div>
+  </aside>
+</main>
+<footer>img → binarize → 边界行走(border walk) → DP 简化 → canonical(旋转起点/统一方向/排序) → 缝合打分 lenSim×dirAlign×exp(-dist/σ) → vs 真值 spec</footer>
+
+<input type="file" id="file-input" accept="image/*" style="display:none">
+
+<script>
+/* =====================================================================
+ * Pattern-from-Image 重建管线沙盒
+ * 目标：图像（或 3D 投影）→ 2D 版片集合 + 缝合关系（GarmentCode spec 形态）
+ * 管线：二值化 → 边界行走 → Douglas-Peucker 简化 → 顶点规范化(canonical)
+ *       → 缝合推断（长度×方向×邻近指数衰减，贪心一对一）
+ * 评测：合成输入带真值 → panel acc / edge recall / stitch F1 / vertex L1
+ * 关键工程点：canonical 化让「轮廓跟踪的任意顶点顺序」与「真值声明顺序」
+ *             进入同一编号空间——没有这一步，一切对比都无意义。
+ * ===================================================================== */
+
+const W = 360, H = 360;
+const cv = {};
+['input', 'contour', 'simplify', 'stitch'].forEach(k => {
+  const c = document.getElementById('c-' + k);
+  c.width = W; c.height = H;
+  cv[k] = c.getContext('2d');
+});
+const logEl = document.getElementById('log');
+function log(msg, cls = '') {
+  const d = document.createElement('div');
+  if (cls) d.className = cls;
+  d.textContent = '» ' + msg;
+  logEl.appendChild(d);
+  logEl.scrollTop = logEl.scrollHeight;
+}
+
+/* ---------- 状态 ---------- */
+let inputImage = null;
+let groundTruth = null;    // {panels: [{pts, name}], stitches: [{a:[p,e], b:[p,e], label}]}
+let stages = { mask: null, contours: [], panels: [], canon: null, stitches: [], stepIdx: -1 };
+const S = { thresh: 128, tol: 3.5, simThresh: 0.3, sigma: 60 };
+
+/* ---------- ① 合成输入：程序画"版片平铺照片"，同帧携带真值 ---------- */
+/* 几何自洽设计：缝合对的边长度相近、方向对齐、位置相邻（平铺版片的物理惯例） */
+const SYNTH = {
+  'synth-t': {
+    label: '合成 T 恤',
+    draw(ctx) {
+      ctx.fillStyle = '#0d1117'; ctx.fillRect(0, 0, W, H);
+      // 前片（含两侧袖窿缺口，9 顶点）
+      ctx.fillStyle = '#d07040';
+      drawPoly(ctx, [[100,60],[160,60],[168,110],[160,118],[163,205],[97,205],[97,118],[89,110],[97,60]]);
+      // 右袖（左边缘 = 袖山，与前片右袖窿等长且相邻）
+      ctx.fillStyle = '#5080c0';
+      drawPoly(ctx, [[175,60],[183,110],[220,130],[212,75]]);
+      // 左袖（右边缘 = 袖山）
+      ctx.fillStyle = '#5080c0';
+      drawPoly(ctx, [[70,60],[78,110],[41,130],[33,75]]);
+    },
+    truth: {
+      panels: [
+        { name: 'front_body', pts: [[100,60],[160,60],[168,110],[160,118],[163,205],[97,205],[97,118],[89,110],[97,60]] },
+        { name: 'sleeve_R',  pts: [[175,60],[183,110],[220,130],[212,75]] },
+        { name: 'sleeve_L',  pts: [[70,60],[78,110],[41,130],[33,75]] }
+      ],
+      stitches: [
+        { a: [0, 1], b: [1, 0], label: '袖窿 R' },   // front.e1 ⇄ sleeve_R.e0（袖山）
+        { a: [0, 7], b: [2, 0], label: '袖窿 L' }    // front.e7 ⇄ sleeve_L.e0
+      ]
+    }
+  },
+  'synth-skirt': {
+    label: '合成 A 字裙',
+    draw(ctx) {
+      ctx.fillStyle = '#0d1117'; ctx.fillRect(0, 0, W, H);
+      // 腰头（下边缘与裙腰等长、相邻）
+      ctx.fillStyle = '#8058b0';
+      drawPoly(ctx, [[110,30],[250,30],[250,50],[110,50]]);
+      // 裙片（上边缘 = 裙腰）
+      ctx.fillStyle = '#c0a040';
+      drawPoly(ctx, [[110,60],[250,60],[268,240],[92,240]]);
+    },
+    truth: {
+      panels: [
+        { name: 'waistband', pts: [[110,30],[250,30],[250,50],[110,50]] },
+        { name: 'skirt',     pts: [[110,60],[250,60],[268,240],[92,240]] }
+      ],
+      stitches: [
+        { a: [0, 2], b: [1, 0], label: '腰缝' }     // waistband.e2(下边) ⇄ skirt.e0(裙腰)
+      ]
+    }
+  }
+};
+function drawPoly(ctx, pts) {
+  ctx.beginPath();
+  ctx.moveTo(pts[0][0], pts[0][1]);
+  for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+  ctx.closePath(); ctx.fill();
+}
+
+function makeInput(key) {
+  const c = document.createElement('canvas');
+  c.width = W; c.height = H;
+  const ctx = c.getContext('2d');
+  SYNTH[key].draw(ctx);
+  // 轻噪声（模拟真实图像），不会桥接 10px 以上间隔
+  const img = ctx.getImageData(0, 0, W, H);
+  for (let i = 0; i < img.data.length; i += 4) {
+    const n = (Math.random() - 0.5) * 18;
+    img.data[i] = clamp255(img.data[i] + n);
+    img.data[i+1] = clamp255(img.data[i+1] + n);
+    img.data[i+2] = clamp255(img.data[i+2] + n);
+  }
+  ctx.putImageData(img, 0, 0);
+  groundTruth = JSON.parse(JSON.stringify(SYNTH[key].truth));
+  return ctx.getImageData(0, 0, W, H);
+}
+function clamp255(v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
+
+/* ---------- ② 二值化 ---------- */
+function binarize(img) {
+  const mask = new Uint8Array(W * H);
+  for (let i = 0, p = 0; i < mask.length; i++, p += 4) {
+    const lum = 0.299 * img.data[p] + 0.587 * img.data[p+1] + 0.114 * img.data[p+2];
+    mask[i] = lum > S.thresh ? 1 : 0;
+  }
+  return mask;
+}
+
+/* ---------- ③ 连通域 + 边界行走（支持凹多边形） ---------- */
+const N8 = [[1,0],[1,1],[0,1],[-1,1],[-1,0],[-1,-1],[0,-1],[1,-1]]; // E 起，顺时针(y 向下)
+function traceContours(mask) {
+  const visited = new Uint8Array(W * H);
+  const contours = [];
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const idx = y * W + x;
+      if (mask[idx] !== 1 || visited[idx]) continue;
+      // flood fill 收集该连通域
+      const stack = [idx], region = [];
+      visited[idx] = 1;
+      while (stack.length) {
+        const ci = stack.pop();
+        region.push(ci);
+        const cx = ci % W, cy = (ci - cx) / W;
+        for (const [dx, dy] of N8) {
+          const nx = cx + dx, ny = cy + dy;
+          if (nx < 0 || ny < 0 || nx >= W || ny >= H) continue;
+          const ni = ny * W + nx;
+          if (mask[ni] === 1 && !visited[ni]) { visited[ni] = 1; stack.push(ni); }
+        }
+      }
+      // 边界像素 = 与背景(或画布外) 4 邻接的前景像素
+      const borderSet = new Set();
+      for (const ci of region) {
+        const cx = ci % W, cy = (ci - cx) / W;
+        let isBorder = false;
+        for (const [dx, dy] of [[0,-1],[1,0],[0,1],[-1,0]]) {
+          const nx = cx + dx, ny = cy + dy;
+          if (nx < 0 || ny < 0 || nx >= W || ny >= H) { isBorder = true; break; }
+          if (mask[ny * W + nx] === 0) { isBorder = true; break; }
+        }
+        if (isBorder) borderSet.add(ci);
+      }
+      if (borderSet.size < 8) continue;
+      // 边界行走：从任意起点，沿最接近当前航向的未访问边界像素走
+      const start = borderSet.values().next().value;
+      const walked = borderWalk(borderSet, start);
+      if (walked.length >= 8) contours.push(walked.map(i => [i % W, ((i - i % W) / W)]));
+    }
+  }
+  return contours;
+}
+function borderWalk(borderSet, start) {
+  const visited = new Set([start]);
+  const ordered = [start];
+  let cur = start, heading = [1, 0];
+  while (true) {
+    const cx = cur % W, cy = (cur - cx) / W;
+    let best = -1, bestDot = -2, bestHead = null;
+    for (const [dx, dy] of N8) {
+      const ni = (cy + dy) * W + (cx + dx);
+      if (!borderSet.has(ni) || visited.has(ni)) continue;
+      const dot = dx * heading[0] + dy * heading[1];
+      if (dot > bestDot) { bestDot = dot; best = ni; bestHead = [dx, dy]; }
+    }
+    if (best < 0) break;
+    visited.add(best);
+    ordered.push(best);
+    cur = best;
+    heading = bestHead;
+  }
+  return ordered;
+}
+
+/* ---------- ④ Douglas–Peucker 边简化（闭合曲线） ---------- */
+function simplifyDP(pts, tol) {
+  if (pts.length < 3) return pts.slice();
+  // 闭合曲线：找最远两点拆成两段链分别简化
+  let far = [0, 0], maxD = -1;
+  for (let i = 0; i < pts.length; i++) {
+    for (let j = i + 1; j < pts.length; j++) {
+      const d = Math.hypot(pts[i][0]-pts[j][0], pts[i][1]-pts[j][1]);
+      if (d > maxD) { maxD = d; far = [i, j]; }
+    }
+  }
+  const chain = pts.slice(far[0], far[1] + 1);
+  const rest = pts.slice(far[1]).concat(pts.slice(0, far[0] + 1));
+  return dpRecurse(chain, tol).slice(0, -1).concat(dpRecurse(rest, tol).slice(0, -1));
+}
+function dpRecurse(pts, tol) {
+  if (pts.length < 3) return pts.slice();
+  const A = pts[0], B = pts[pts.length - 1];
+  let maxD = -1, maxI = -1;
+  for (let i = 1; i < pts.length - 1; i++) {
+    const d = pointSegDist(pts[i], A, B);
+    if (d > maxD) { maxD = d; maxI = i; }
+  }
+  if (maxD <= tol) return [A, B];
+  return dpRecurse(pts.slice(0, maxI + 1), tol).slice(0, -1).concat(dpRecurse(pts.slice(maxI), tol));
+}
+function pointSegDist(P, A, B) {
+  const ABx = B[0]-A[0], ABy = B[1]-A[1];
+  const APx = P[0]-A[0], APy = P[1]-A[1];
+  const len2 = ABx*ABx + ABy*ABy;
+  if (len2 === 0) return Math.hypot(APx, APy);
+  let t = (APx*ABx + APy*ABy) / len2;
+  t = Math.max(0, Math.min(1, t));
+  return Math.hypot(P[0]-(A[0]+t*ABx), P[1]-(A[1]+t*ABy));
+}
+
+/* ---------- ⑤ 顶点规范化 canonical（评测可比性的关键） ---------- */
+/* 1. 方向统一（shoelace 同号）2. 旋转起点到字典序最小顶点 3. 面板按首顶点排序
+ * 返回 {panels, panelPos(旧→新), edgeRemap[旧panel][旧edge]→新edge} */
+function canonicalizePanels(panels) {
+  const outs = panels.map((p, pi) => {
+    let pts = p.pts.slice();
+    if (shoelace(pts) < 0) pts = pts.slice().reverse();
+    let m = 0;
+    for (let i = 1; i < pts.length; i++) {
+      if (pts[i][0] < pts[m][0] || (pts[i][0] === pts[m][0] && pts[i][1] < pts[m][1])) m = i;
+    }
+    const norm = pts.slice(m).concat(pts.slice(0, m));
+    const n = p.pts.length;
+    // 边映射：新边 j（norm[j]→norm[j+1]）对应原边 k（端点集合相同，无向匹配）
+    const edgeMap = new Array(n).fill(-1);
+    for (let j = 0; j < n; j++) {
+      const A = norm[j], B = norm[(j + 1) % n];
+      for (let k = 0; k < n; k++) {
+        const C = p.pts[k], D = p.pts[(k + 1) % n];
+        if ((close2(A, C) && close2(B, D)) || (close2(A, D) && close2(B, C))) { edgeMap[j] = k; break; }
+      }
+    }
+    return { pts: norm, origIdx: pi, edgeMap, key: norm[0][0] * 1e6 + norm[0][1] };
+  });
+  outs.sort((a, b) => a.key - b.key);
+  const panelPos = {};
+  outs.forEach((o, newPos) => { panelPos[o.origIdx] = newPos; });
+  return {
+    panels: outs.map(o => ({ pts: o.pts })),
+    panelPos,
+    edgeMaps: outs.map(o => o.edgeMap),  // edgeMaps[新面板位置][新边] = 旧边
+    invEdgeMaps: (() => {
+      // invEdgeMaps[新面板位置][旧边] = 新边
+      return outs.map(o => {
+        const inv = new Array(o.edgeMap.length).fill(-1);
+        o.edgeMap.forEach((oldE, newE) => { if (oldE >= 0) inv[oldE] = newE; });
+        return inv;
+      });
+    })()
+  };
+}
+function close2(a, b) { return Math.abs(a[0]-b[0]) < 2.5 && Math.abs(a[1]-b[1]) < 2.5; }
+function shoelace(pts) {
+  let a = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const j = (i + 1) % pts.length;
+    a += pts[i][0]*pts[j][1] - pts[j][0]*pts[i][1];
+  }
+  return a / 2;
+}
+
+/* ---------- ⑥ 缝合推断：物理打分 + 贪心一对一 ---------- */
+/* score = lenSim × dirAlign × exp(-dist/σ)
+ * 直觉：平铺版片上，待缝合的两条边 等长、近似平行、相邻摆放（版师排料惯例） */
+function inferStitches(canonPanels) {
+  const edges = [];
+  canonPanels.forEach((p, pi) => {
+    const n = p.pts.length;
+    for (let ei = 0; ei < n; ei++) {
+      const a = p.pts[ei], b = p.pts[(ei + 1) % n];
+      const len = Math.hypot(b[0]-a[0], b[1]-a[1]);
+      if (len < 18) continue;   // 短边不参与（通常是简化噪声/转角）
+      edges.push({ panel: pi, ei, a, b, len, mid: [(a[0]+b[0])/2, (a[1]+b[1])/2] });
+    }
+  });
+  const pairs = [];
+  for (let i = 0; i < edges.length; i++) {
+    for (let j = i + 1; j < edges.length; j++) {
+      if (edges[i].panel === edges[j].panel) continue;
+      const e1 = edges[i], e2 = edges[j];
+      const lenSim = 1 - Math.min(1, Math.abs(e1.len - e2.len) / Math.max(e1.len, e2.len));
+      const d1 = [(e1.b[0]-e1.a[0])/e1.len, (e1.b[1]-e1.a[1])/e1.len];
+      const d2 = [(e2.b[0]-e2.a[0])/e2.len, (e2.b[1]-e2.a[1])/e2.len];
+      const dirAlign = Math.abs(d1[0]*d2[0] + d1[1]*d2[1]);
+      const dist = Math.hypot(e1.mid[0]-e2.mid[0], e1.mid[1]-e2.mid[1]);
+      const prox = Math.exp(-dist / S.sigma);
+      const score = lenSim * dirAlign * prox;
+      if (score >= S.simThresh) pairs.push({ e1, e2, score, lenSim, dirAlign, prox });
+    }
+  }
+  pairs.sort((a, b) => b.score - a.score);
+  const used = new Set();
+  const result = [];
+  for (const pr of pairs) {
+    const k1 = pr.e1.panel + '-' + pr.e1.ei, k2 = pr.e2.panel + '-' + pr.e2.ei;
+    if (used.has(k1) || used.has(k2)) continue;
+    used.add(k1); used.add(k2);
+    result.push(pr);
+  }
+  return result;
+}
+
+/* ---------- ⑦ 评测（stitch 按几何位置匹配，对顶点数偏移鲁棒） ---------- */
+/* 论文实践（Sewformer/AutoSew）：边按几何而非索引匹配——简化合并短边会整体
+ * 平移边编号，但几何位置稳定。本评测：预测边 ↔ 真值边 中点距离 < 12px 且
+ * 长度差 < 15px 即视为同一条边；stitch 对 = 无序边对，两边都几何匹配即 TP。 */
+function evaluate(canon, stitches) {
+  if (!groundTruth) return null;
+  // 真值边几何表
+  const gtEdges = [];   // {panel, ei, mid, len}
+  groundTruth.panels.forEach((p, pi) => {
+    const n = p.pts.length;
+    for (let ei = 0; ei < n; ei++) {
+      const a = p.pts[ei], b = p.pts[(ei + 1) % n];
+      const len = Math.hypot(b[0]-a[0], b[1]-a[1]);
+      gtEdges.push({ panel: pi, ei, mid: [(a[0]+b[0])/2, (a[1]+b[1])/2], len, a, b });
+    }
+  });
+  // 预测边几何表（canonical 空间）
+  const predEdges = [];
+  canon.panels.forEach((p, pi) => {
+    const n = p.pts.length;
+    for (let ei = 0; ei < n; ei++) {
+      const a = p.pts[ei], b = p.pts[(ei + 1) % n];
+      predEdges.push({ panel: pi, ei, mid: [(a[0]+b[0])/2, (a[1]+b[1])/2], len: Math.hypot(b[0]-a[0], b[1]-a[1]), a, b });
+    }
+  });
+  function edgesGeomMatch(e1, e2) {
+    const dm = Math.hypot(e1.mid[0]-e2.mid[0], e1.mid[1]-e2.mid[1]);
+    const dl = Math.abs(e1.len - e2.len);
+    return dm < 12 && dl < 15;
+  }
+  // 真值 stitch → 边几何对；预测 stitch → 边几何对
+  const gtPairs = groundTruth.stitches.map(s => {
+    const ea = gtEdges.find(e => e.panel === s.a[0] && e.ei === s.a[1]);
+    const eb = gtEdges.find(e => e.panel === s.b[0] && e.ei === s.b[1]);
+    return { ea, eb, label: s.label };
+  });
+  const predPairs = stitches.map(s => {
+    const ea = predEdges.find(e => e.panel === s.e1.panel && e.ei === s.e1.ei) ||
+               s.e1;  // inferStitches 的边自带 mid/len
+    const eb = predEdges.find(e => e.panel === s.e2.panel && e.ei === s.e2.ei) || s.e2;
+    return { ea, eb };
+  });
+  let tp = 0;
+  const matchedPred = new Set();
+  gtPairs.forEach(gp => {
+    predPairs.forEach((pp, pi) => {
+      if (matchedPred.has(pi)) return;
+      if ((edgesGeomMatch(gp.ea, pp.ea) && edgesGeomMatch(gp.eb, pp.eb)) ||
+          (edgesGeomMatch(gp.ea, pp.eb) && edgesGeomMatch(gp.eb, pp.ea))) {
+        tp++; matchedPred.add(pi);
+      }
+    });
+  });
+  const precision = predPairs.length ? tp / predPairs.length : 0;
+  const recall = gtPairs.length ? tp / gtPairs.length : 0;
+  const f1 = (precision + recall) ? 2 * precision * recall / (precision + recall) : 0;
+
+  // panel acc
+  const panelAcc = canon.panels.length === groundTruth.panels.length ? 1 : 0;
+  // edge recall + vertex L1（按边长匹配）
+  let hitE = 0, totalE = 0, l1acc = 0;
+  gtEdges.forEach(ge => {
+    if (ge.len < 5) return;
+    totalE++;
+    let best = 1e9;
+    for (const pe of predEdges) {
+      const l1 = Math.abs(pe.len - ge.len);
+      if (l1 < best) best = l1;
+    }
+    if (best < 8) hitE++;
+    l1acc += Math.min(best, 99);
+  });
+  return {
+    panelAcc,
+    edgeRecall: totalE ? hitE / totalE : 0,
+    stitchF1: f1,
+    vertexL1: totalE ? l1acc / totalE : 0,
+    gtCount: gtPairs.length, predCount: predPairs.length, tp
+  };
+}
+
+/* ---------- 渲染 ---------- */
+function drawInput() {
+  const ctx = cv.input;
+  if (inputImage) ctx.putImageData(inputImage, 0, 0);
+  else { ctx.fillStyle = '#0d1117'; ctx.fillRect(0, 0, W, H); }
+  document.getElementById('info-input').textContent = inputImage ? `${W}×${H}` : '空';
+}
+function drawContour() {
+  const ctx = cv.contour;
+  ctx.fillStyle = '#0d1117'; ctx.fillRect(0, 0, W, H);
+  if (stages.mask) {
+    ctx.fillStyle = 'rgba(77,163,255,0.18)';
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+      if (stages.mask[y * W + x]) ctx.fillRect(x, y, 1, 1);
+    }
+  }
+  ctx.strokeStyle = '#ffd166';
+  ctx.lineWidth = 1.5;
+  stages.contours.forEach(c => {
+    ctx.beginPath();
+    ctx.moveTo(c[0][0], c[0][1]);
+    for (let i = 1; i < c.length; i++) ctx.lineTo(c[i][0], c[i][1]);
+    ctx.closePath(); ctx.stroke();
+  });
+  document.getElementById('info-contour').textContent = `${stages.contours.length} contours`;
+}
+const PCOLORS = ['#4da3ff', '#34d399', '#f4a261', '#e9c46a', '#b5838d'];
+function drawPanels(ctx) {
+  ctx.fillStyle = '#0d1117'; ctx.fillRect(0, 0, W, H);
+  const panels = stages.canon ? stages.canon.panels : stages.panels;
+  panels.forEach((p, i) => {
+    ctx.beginPath();
+    ctx.moveTo(p.pts[0][0], p.pts[0][1]);
+    for (let j = 1; j < p.pts.length; j++) ctx.lineTo(p.pts[j][0], p.pts[j][1]);
+    ctx.closePath();
+    ctx.fillStyle = PCOLORS[i % PCOLORS.length] + '26';
+    ctx.fill();
+    ctx.strokeStyle = PCOLORS[i % PCOLORS.length];
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    p.pts.forEach(pt => {
+      ctx.beginPath(); ctx.arc(pt[0], pt[1], 3, 0, Math.PI*2);
+      ctx.fillStyle = '#ff6b81'; ctx.fill();
+    });
+    // 边序号
+    const n = p.pts.length;
+    for (let ei = 0; ei < n; ei++) {
+      const a = p.pts[ei], b = p.pts[(ei+1)%n];
+      const mx = (a[0]+b[0])/2, my = (a[1]+b[1])/2;
+      ctx.fillStyle = '#cfe4ff';
+      ctx.font = '9px Consolas';
+      ctx.textAlign = 'center';
+      ctx.fillText('e' + ei, mx, my - 3);
+    }
+    const area = Math.abs(shoelace(p.pts));
+    const cx = p.pts.reduce((s,q)=>s+q[0],0)/n, cy = p.pts.reduce((s,q)=>s+q[1],0)/n;
+    ctx.fillStyle = PCOLORS[i % PCOLORS.length];
+    ctx.font = '10px Consolas';
+    ctx.fillText(`P${i} · ${n}边 · ${area|0}px²`, cx, cy + 4);
+  });
+  document.getElementById('info-simplify').textContent = `${panels.length} panels (canonical)`;
+}
+function drawStitch() {
+  const ctx = cv.stitch;
+  ctx.fillStyle = '#0d1117'; ctx.fillRect(0, 0, W, H);
+  stages.canon.panels.forEach((p, i) => {
+    ctx.beginPath();
+    ctx.moveTo(p.pts[0][0], p.pts[0][1]);
+    for (let j = 1; j < p.pts.length; j++) ctx.lineTo(p.pts[j][0], p.pts[j][1]);
+    ctx.closePath();
+    ctx.strokeStyle = PCOLORS[i % PCOLORS.length] + '66';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  });
+  stages.stitches.forEach(s => {
+    ctx.strokeStyle = '#ffd166';
+    ctx.lineWidth = 2;
+    ctx.setLineDash([6, 4]);
+    ctx.beginPath();
+    ctx.moveTo(s.e1.mid[0], s.e1.mid[1]);
+    ctx.lineTo(s.e2.mid[0], s.e2.mid[1]);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    const mx = (s.e1.mid[0]+s.e2.mid[0])/2, my = (s.e1.mid[1]+s.e2.mid[1])/2;
+    ctx.fillStyle = '#ffd166';
+    ctx.font = '9px Consolas';
+    ctx.textAlign = 'center';
+    ctx.fillText(s.score.toFixed(2), mx, my - 4);
+  });
+  document.getElementById('info-stitch').textContent = `${stages.stitches.length} stitches`;
+}
+
+/* ---------- 管线执行 ---------- */
+function resetStages() {
+  stages = { mask: null, contours: [], panels: [], canon: null, stitches: [], stepIdx: -1 };
+  setPSteps(-1);
+  clearMetrics();
+  drawInput(); drawContour();
+  cv.simplify.fillStyle = '#0d1117'; cv.simplify.fillRect(0, 0, W, H);
+  cv.stitch.fillStyle = '#0d1117'; cv.stitch.fillRect(0, 0, W, H);
+  document.getElementById('info-simplify').textContent = '—';
+  document.getElementById('info-stitch').textContent = '—';
+  document.getElementById('info-contour').textContent = '—';
+  logEl.innerHTML = '';
+}
+function setPSteps(done) {
+  document.querySelectorAll('.pstep').forEach(el => {
+    const s = +el.dataset.s;
+    el.classList.toggle('done', s <= done);
+    el.classList.toggle('active', s === done + 1);
+  });
+}
+function runStep() {
+  stages.stepIdx++;
+  const i = stages.stepIdx;
+  setPSteps(i);
+  switch (i) {
+    case 0:
+      if (!inputImage) { log('无输入图像，先选择合成样本或上传', 'warn'); stages.stepIdx--; return; }
+      stages.mask = binarize(inputImage);
+      const fg = stages.mask.reduce((s, v) => s + v, 0);
+      log(`binarize: 阈值 ${S.thresh} → 前景 ${(100*fg/(W*H)).toFixed(1)}%`, 'ok');
+      break;
+    case 1:
+      stages.contours = traceContours(stages.mask);
+      stages.contours.forEach((c, ci) => log(`trace: 连通域 ${ci} → 边界 ${c.length}px`));
+      if (!stages.contours.length) log('未找到轮廓：调低二值化阈值', 'warn');
+      break;
+    case 2:
+      stages.panels = stages.contours.map(c => ({ pts: simplifyDP(c, S.tol) }))
+        .filter(p => p.pts.length >= 3);
+      stages.panels.forEach((p, pi) => log(`simplify: P${pi} → ${p.pts.length} 边 (tol ${S.tol}px)`));
+      break;
+    case 3:
+      stages.canon = canonicalizePanels(stages.panels);
+      log(`canonical: 方向统一 + 起点旋转 + 面板排序 → ${stages.canon.panels.length} panels`, 'ok');
+      drawPanels(cv.simplify);
+      break;
+    case 4:
+      stages.stitches = inferStitches(stages.canon.panels);
+      stages.stitches.forEach(s =>
+        log(`match: P${s.e1.panel}.e${s.e1.ei} ⇄ P${s.e2.panel}.e${s.e2.ei} = ${s.score.toFixed(3)} (len×dir×prox: ${s.lenSim.toFixed(2)}×${s.dirAlign.toFixed(2)}×${s.prox.toFixed(2)})`));
+      if (!stages.stitches.length) log('无匹配缝合对：调低匹配阈值', 'warn');
+      break;
+    case 5: {
+      const m = evaluate(stages.canon, stages.stitches);
+      if (m) {
+        document.getElementById('m-panel').textContent = m.panelAcc === 1 ? '100%' : '0%';
+        document.getElementById('m-edge').textContent = (m.edgeRecall * 100).toFixed(0) + '%';
+        document.getElementById('m-stitch').textContent = (m.stitchF1 * 100).toFixed(0) + '%';
+        document.getElementById('m-geo').textContent = m.vertexL1.toFixed(1) + 'px';
+        log(`score: panel ${m.panelAcc*100}% / edge ${(m.edgeRecall*100).toFixed(0)}% / stitch F1 ${(m.stitchF1*100).toFixed(0)}% (TP ${m.tp}/${m.gtCount} GT, pred ${m.predCount}) / L1 ${m.vertexL1.toFixed(1)}px`, 'ok');
+      } else {
+        log('score: 上传图像无真值，跳过评测', 'warn');
+      }
+      break;
+    }
+    default:
+      stages.stepIdx--;
+      log('管线已完成：重置后可重跑', 'warn');
+  }
+  if (i >= 0 && i <= 1) drawContour();
+  if (i === 2) drawPanels(cv.simplify);
+}
+function clearMetrics() {
+  ['m-panel','m-edge','m-stitch','m-geo'].forEach(id => document.getElementById(id).textContent = '—');
+}
+
+/* ---------- 绑定 ---------- */
+document.getElementById('input-select').onchange = function() {
+  if (this.value === 'upload') {
+    document.getElementById('file-input').click();
+    return;
+  }
+  inputImage = makeInput(this.value);
+  resetStages();
+  drawInput();
+  log(`输入: ${SYNTH[this.value].label} · 真值 ${groundTruth.panels.length} panels / ${groundTruth.stitches.length} stitches`);
+};
+document.getElementById('file-input').onchange = function() {
+  const f = this.files[0];
+  if (!f) return;
+  const img = new Image();
+  img.onload = () => {
+    const c = document.createElement('canvas');
+    c.width = W; c.height = H;
+    const ctx = c.getContext('2d');
+    ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
+    const sc = Math.max(W / img.width, H / img.height);
+    const dw = img.width * sc, dh = img.height * sc;
+    ctx.drawImage(img, (W - dw)/2, (H - dh)/2, dw, dh);
+    inputImage = ctx.getImageData(0, 0, W, H);
+    groundTruth = null;
+    resetStages();
+    drawInput();
+    log(`上传: ${f.name} (${img.width}×${img.height}) → ${W}×${H}（无真值，仅可视化）`);
+  };
+  img.src = URL.createObjectURL(f);
+};
+document.getElementById('btn-run').onclick = () => {
+  resetStages();
+  drawInput();
+  let guard = 0;
+  while (stages.stepIdx < 5 && guard++ < 10) runStep();
+};
+document.getElementById('btn-step').onclick = runStep;
+document.getElementById('btn-reset').onclick = () => { resetStages(); drawInput(); };
+
+const PB = [
+  ['thresh', 'v-thresh', 'p-thresh', v => v],
+  ['tol', 'v-tol', 'p-tol', v => v + 'px'],
+  ['simThresh', 'v-sim', 'p-sim', v => v.toFixed(2)]
+];
+PB.forEach(([key, vid, pid, fmt]) => {
+  const inp = document.getElementById(pid), val = document.getElementById(vid);
+  inp.value = S[key];
+  val.textContent = fmt(S[key]);
+  inp.oninput = () => {
+    S[key] = parseFloat(inp.value);
+    val.textContent = fmt(S[key]);
+  };
+});
+
+/* init */
+inputImage = makeInput('synth-t');
+resetStages();
+drawInput();
+log('沙盒就绪：▶ 运行管线，或单步观察各阶段（含 canonical 规范化）');
+</script>
+</body>
+</html>

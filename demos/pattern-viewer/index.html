@@ -1,0 +1,436 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pattern Viewer · 缝纫版片可视化器</title>
+<style>
+:root {
+  --bg: #101418; --panel: #1a2026; --text: #e8edf2; --muted: #8a99a6;
+  --accent: #4da3ff; --border: rgba(255,255,255,.08);
+  --serif: "Noto Serif SC", "Songti SC", serif; --sans: "PingFang SC", "Microsoft YaHei", sans-serif;
+  --mono: "Cascadia Code", Consolas, monospace;
+}
+* { box-sizing: border-box; margin: 0; }
+body { background: var(--bg); color: var(--text); font-family: var(--sans); overflow: hidden; height: 100vh; display: flex; flex-direction: column; }
+header { padding: 10px 18px; border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 14px; flex-wrap: wrap; background: var(--panel); }
+header h1 { font-size: 15px; font-weight: 600; }
+header .sub { font-size: 12px; color: var(--muted); }
+.controls { margin-left: auto; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.controls select, .controls button {
+  background: #222b33; color: var(--text); border: 1px solid var(--border);
+  border-radius: 6px; padding: 5px 10px; font-size: 12px; cursor: pointer; font-family: var(--sans);
+}
+.controls button:hover { border-color: var(--accent); }
+.controls label { font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 4px; cursor: pointer; }
+main { flex: 1; display: flex; min-height: 0; }
+#stage { flex: 1; position: relative; }
+svg#canvas { width: 100%; height: 100%; display: block; cursor: grab; }
+aside {
+  width: 300px; border-left: 1px solid var(--border); background: var(--panel);
+  overflow-y: auto; padding: 14px; font-size: 13px; flex-shrink: 0;
+}
+aside h2 { font-size: 13px; color: var(--accent); margin-bottom: 8px; font-family: var(--mono); font-weight: 600; }
+.panel-item { padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; margin-bottom: 8px; cursor: pointer; transition: border-color .15s; }
+.panel-item:hover, .panel-item.active { border-color: var(--accent); }
+.panel-item b { display: block; font-size: 13px; margin-bottom: 3px; }
+.panel-item span { color: var(--muted); font-size: 11.5px; font-family: var(--mono); }
+.stitch-item { padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; margin-bottom: 8px; font-family: var(--mono); font-size: 12px; cursor: pointer; }
+.stitch-item:hover { border-color: var(--accent); }
+.stitch-item .pair { color: var(--muted); font-size: 11px; display: block; margin-top: 2px; }
+#tip {
+  position: absolute; background: #0b0f13; border: 1px solid var(--accent); border-radius: 8px;
+  padding: 8px 12px; font-size: 12px; font-family: var(--mono); pointer-events: none;
+  display: none; z-index: 10; max-width: 300px; line-height: 1.6; color: var(--text);
+  box-shadow: 0 8px 24px rgba(0,0,0,.5);
+}
+.legend { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; font-size: 11.5px; color: var(--muted); }
+.legend .li { display: flex; align-items: center; gap: 8px; }
+.legend .sw { width: 22px; height: 3px; border-radius: 2px; }
+footer { padding: 6px 18px; font-size: 11px; color: var(--muted); border-top: 1px solid var(--border); background: var(--panel); font-family: var(--mono); }
+@media (max-width: 900px) { aside { display: none; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Sewing Pattern Viewer</h1>
+  <span class="sub">缝纫版片可视化器 · panels + stitches 数据结构直读</span>
+  <div class="controls">
+    <select id="garment-select"></select>
+    <label><input type="checkbox" id="show-stitches" checked> 缝合关系</label>
+    <label><input type="checkbox" id="show-labels" checked> 面板标签</label>
+    <button id="btn-random">随机排列</button>
+    <button id="btn-neat">平铺排列</button>
+  </div>
+</header>
+<main>
+  <div id="stage">
+    <svg id="canvas" xmlns="http://www.w3.org/2000/svg"></svg>
+    <div id="tip"></div>
+  </div>
+  <aside>
+    <h2>PANELS <span id="panel-count"></span></h2>
+    <div id="panel-list"></div>
+    <h2 style="margin-top:16px">STITCHES <span id="stitch-count"></span></h2>
+    <div id="stitch-list"></div>
+    <div class="legend">
+      <div class="li"><span class="sw" style="background:#4da3ff"></span>panel 轮廓（可点击）</div>
+      <div class="li"><span class="sw" style="background:rgba(255,255,255,.25); height:14px; width:14px; border-radius:3px"></span>版片填充</div>
+      <div class="li"><span class="sw" style="background:#ffd166"></span>stitch 缝合对（虚线，悬停看详情）</div>
+      <div class="li"><span class="sw" style="background:#ff6b81"></span>edge 序号锚点</div>
+    </div>
+  </aside>
+</main>
+<footer>数据结构参照 GarmentCode &lt;name&gt;_specification.json（panels / edges / stitches / placement）· 纯前端零依赖</footer>
+
+<script>
+/* ============ 数据：三套内置版型（GarmentCode spec 的极简形态） ============ */
+/* panel: {name, color, placement:[x,y], edges:[{type, points...}]}  edge 序列首尾相接构成闭合环 */
+const GARMENTS = {
+  tshirt: {
+    label: 'T 恤（5 片）',
+    panels: [
+      { name: 'front_body', color: '#2e7dd1', placement: [240, 120], edges: [
+        {type:'line', to:[0,-46]}, {type:'line', to:[36,0]}, {type:'line', to:[0,10]},
+        {type:'curve', to:[-14,26], c1:[0,4], c2:[-6,16]}, {type:'line', to:[-44,0]},
+        {type:'curve', to:[-14,-26], c1:[-8,-16], c2:[0,-4]}, {type:'line', to:[0,-10]}, {type:'line', to:[36,0]}
+      ]},
+      { name: 'back_body', color: '#2a9d8f', placement: [110, 120], edges: [
+        {type:'line', to:[0,-44]}, {type:'line', to:[38,0]}, {type:'line', to:[0,88]}, {type:'line', to:[-76,0]}, {type:'line', to:[0,-44]}
+      ]},
+      { name: 'sleeve_L', color: '#e9c46a', placement: [420, 100], edges: [
+        {type:'line', to:[-14,-28]}, {type:'line', to:[40,6]}, {type:'line', to:[6,36]}, {type:'line', to:[-32,-14]}
+      ]},
+      { name: 'sleeve_R', color: '#e76f51', placement: [420, 220], edges: [
+        {type:'line', to:[-14,28]}, {type:'line', to:[40,-6]}, {type:'line', to:[6,-36]}, {type:'line', to:[-32,14]}
+      ]},
+      { name: 'neckband', color: '#9b5de5', placement: [110, 320], edges: [
+        {type:'line', to:[30,0]}, {type:'line', to:[0,10]}, {type:'line', to:[-60,0]}, {type:'line', to:[0,-10]}
+      ]}
+    ],
+    stitches: [
+      {a:['front_body',0], b:['back_body',1], label:'肩缝 shoulder'},
+      {a:['front_body',0], b:['back_body',4], label:'肩缝 shoulder'},
+      {a:['front_body',2], b:['back_body',2], label:'侧缝 side', note:'上下两端'},
+      {a:['front_body',7], b:['sleeve_L',0], label:'袖窿 armhole', note:'前袖山'},
+      {a:['front_body',1], b:['sleeve_R',1], label:'袖窿 armhole', note:'前袖窿'},
+      {a:['back_body',1], b:['sleeve_L',1], label:'袖窿 armhole', note:'后袖山'},
+      {a:['back_body',1], b:['sleeve_R',0], label:'袖窿 armhole', note:'后袖窿'},
+      {a:['front_body',3], b:['neckband',1], label:'领口 neckline'},
+      {a:['back_body',0], b:['neckband',3], label:'领口 neckline'}
+    ]
+  },
+  skirt: {
+    label: 'A 字裙（3 片）',
+    panels: [
+      { name: 'skirt_front', color: '#2e7dd1', placement: [200, 100], edges: [
+        {type:'line', to:[0,-20]}, {type:'line', to:[44,0]}, {type:'line', to:[6,84]}, {type:'line', to:[-94,0]}, {type:'line', to:[6,-84]}
+      ]},
+      { name: 'skirt_back', color: '#2a9d8f', placement: [200, 260], edges: [
+        {type:'line', to:[0,-20]}, {type:'line', to:[44,0]}, {type:'line', to:[6,84]}, {type:'line', to:[-94,0]}, {type:'line', to:[6,-84]}
+      ]},
+      { name: 'waistband', color: '#9b5de5', placement: [420, 130], edges: [
+        {type:'line', to:[36,0]}, {type:'line', to:[0,9]}, {type:'line', to:[-72,0]}, {type:'line', to:[0,-9]}
+      ]}
+    ],
+    stitches: [
+      {a:['skirt_front',1], b:['skirt_back',3], label:'侧缝 side'},
+      {a:['skirt_front',3], b:['skirt_back',1], label:'侧缝 side'},
+      {a:['skirt_front',0], b:['waistband',2], label:'腰缝 waist', note:'ruffle=1.05 轻微抽褶'},
+      {a:['skirt_back',0], b:['waistband',2], label:'腰缝 waist', note:'ruffle=1.05 轻微抽褶'}
+    ]
+  },
+  shirt: {
+    label: '衬衫（6 片，含翻领）',
+    panels: [
+      { name: 'front_L', color: '#2e7dd1', placement: [180, 120], edges: [
+        {type:'line', to:[0,-40]}, {type:'line', to:[30,0]}, {type:'line', to:[0,80]}, {type:'line', to:[-60,0]}, {type:'line', to:[0,-40]}
+      ]},
+      { name: 'front_R', color: '#3d8fd6', placement: [280, 120], edges: [
+        {type:'line', to:[0,40]}, {type:'line', to:[30,0]}, {type:'line', to:[0,-80]}, {type:'line', to:[-60,0]}, {type:'line', to:[0,40]}
+      ]},
+      { name: 'back_body', color: '#2a9d8f', placement: [60, 130], edges: [
+        {type:'line', to:[0,-42]}, {type:'line', to:[40,0]}, {type:'line', to:[0,86]}, {type:'line', to:[-82,0]}, {type:'line', to:[0,-44]}
+      ]},
+      { name: 'collar_stand', color: '#e9c46a', placement: [460, 100], edges: [
+        {type:'line', to:[28,0]}, {type:'line', to:[0,8]}, {type:'line', to:[-56,0]}, {type:'line', to:[0,-8]}
+      ]},
+      { name: 'collar_top', color: '#f4a261', placement: [460, 180], edges: [
+        {type:'line', to:[30,0]}, {type:'line', to:[0,10]}, {type:'line', to:[-60,0]}, {type:'line', to:[0,-10]}
+      ]},
+      { name: 'cuff', color: '#9b5de5', placement: [460, 260], edges: [
+        {type:'line', to:[24,0]}, {type:'line', to:[0,8]}, {type:'line', to:[-48,0]}, {type:'line', to:[0,-8]}
+      ]}
+    ],
+    stitches: [
+      {a:['front_L',1], b:['back_body',4], label:'肩缝'},
+      {a:['front_R',1], b:['back_body',1], label:'肩缝'},
+      {a:['front_L',2], b:['back_body',2], label:'侧缝'},
+      {a:['front_L',3], b:['front_R',3], label:'前中门襟', note:'叠门 + 纽扣'},
+      {a:['front_L',0], b:['collar_stand',2], label:'领窝'},
+      {a:['front_R',0], b:['collar_stand',2], label:'领窝'},
+      {a:['collar_stand',1], b:['collar_top',3], label:'翻领线', note:'上下领对缝'},
+      {a:['front_L',1], b:['cuff',0], label:'袖克夫', note:'示意'}
+    ]
+  }
+};
+
+/* ============ 渲染 ============ */
+const svg = document.getElementById('canvas');
+const tip = document.getElementById('tip');
+let current = null;          // 当前 garment 对象（深拷贝）
+let neatMode = true;
+let hoverStitch = null;
+let scale = 1, panX = 0, panY = 0;
+
+function deepG(g) { return JSON.parse(JSON.stringify(g)); }
+
+/* 计算每个 panel 的顶点序列 + 每条边的采样点（曲线用三次贝塞尔近似） */
+function computePanelGeometry(panel) {
+  let x = 0, y = 0;
+  const verts = [[0,0]];
+  const edgeSamples = [];  // 每条边的折线采样（含起点）
+  panel.edges.forEach((e, i) => {
+    const pts = [[x, y]];
+    if (e.type === 'curve') {
+      for (let t = 0.1; t < 1; t += 0.1) {
+        const mt = 1 - t;
+        pts.push([
+          mt*mt*mt*x + 3*mt*mt*t*(x + e.c1[0]) + 3*mt*t*t*(x + e.to[0] + e.c2[0]) + t*t*t*(x + e.to[0]),
+          mt*mt*mt*y + 3*mt*mt*t*(y + e.c1[1]) + 3*mt*t*t*(y + e.to[1] + e.c2[1]) + t*t*t*(y + e.to[1])
+        ]);
+      }
+    }
+    pts.push([x + e.to[0], y + e.to[1]]);
+    x += e.to[0]; y += e.to[1];
+    edgeSamples.push(pts);
+    verts.push([x, y]);
+  });
+  if (verts.length && Math.abs(verts[verts.length-1][0]) < 1e-6 && Math.abs(verts[verts.length-1][1]) < 1e-6) verts.pop();
+  return { verts, edgeSamples };
+}
+
+function panelPolyline(panel) {
+  const g = computePanelGeometry(panel);
+  const pts = [];
+  g.edgeSamples.forEach(es => { es.forEach(p => pts.push(p)); });
+  return pts;
+}
+
+/* 求一条 panel 边的中点（世界坐标） */
+function edgeMid(panel, idx) {
+  const g = computePanelGeometry(panel);
+  const es = g.edgeSamples[idx];
+  const p = es[Math.floor(es.length / 2)];
+  return [panel.placement[0] + p[0], panel.placement[1] + p[1]];
+}
+
+function loadGarment(key) {
+  current = deepG(GARMENTS[key]);
+  current.panels.forEach(p => p._geom = computePanelGeometry(p));
+  render();
+  renderSidebar();
+}
+
+function render() {
+  if (!current) return;
+  const NS = 'http://www.w3.org/2000/svg';
+  svg.innerHTML = '';
+  svg.setAttribute('viewBox', '0 0 900 520');
+
+  const gRoot = document.createElementNS(NS, 'g');
+  gRoot.setAttribute('transform', `translate(${panX},${panY}) scale(${scale})`);
+  svg.appendChild(gRoot);
+
+  // 背景网格
+  const grid = document.createElementNS(NS, 'g');
+  grid.setAttribute('opacity', '0.06');
+  for (let gx = 0; gx <= 900; gx += 30) {
+    const l = document.createElementNS(NS, 'line');
+    l.setAttribute('x1', gx); l.setAttribute('y1', 0); l.setAttribute('x2', gx); l.setAttribute('y2', 520);
+    grid.appendChild(l);
+  }
+  for (let gy = 0; gy <= 520; gy += 30) {
+    const l = document.createElementNS(NS, 'line');
+    l.setAttribute('x1', 0); l.setAttribute('y1', gy); l.setAttribute('x2', 900); l.setAttribute('y2', gy);
+    grid.appendChild(l);
+  }
+  gRoot.appendChild(grid);
+
+  // 缝合关系（虚线连线 + 中点标记）
+  if (document.getElementById('show-stitches').checked) {
+    current.stitches.forEach((s, si) => {
+      const pa = current.panels.find(p => p.name === s.a[0]);
+      const pb = current.panels.find(p => p.name === s.b[0]);
+      if (!pa || !pb) return;
+      const [x1, y1] = edgeMid(pa, s.a[1]);
+      const [x2, y2] = edgeMid(pb, s.b[1]);
+      const l = document.createElementNS(NS, 'line');
+      l.setAttribute('x1', x1); l.setAttribute('y1', y1); l.setAttribute('x2', x2); l.setAttribute('y2', y2);
+      l.setAttribute('stroke', si === hoverStitch ? '#ff6b81' : '#ffd166');
+      l.setAttribute('stroke-width', si === hoverStitch ? 2.5 : 1.4);
+      l.setAttribute('stroke-dasharray', '6 4');
+      l.setAttribute('cursor', 'pointer');
+      l.addEventListener('mouseenter', ev => { hoverStitch = si; showTip(ev, s, x1, y1, x2, y2); render(); });
+      l.addEventListener('mousemove', ev => moveTip(ev));
+      l.addEventListener('mouseleave', () => { hoverStitch = null; hideTip(); render(); });
+      gRoot.appendChild(l);
+    });
+  }
+
+  // 版片
+  current.panels.forEach((p, pi) => {
+    const poly = panelPolyline(p);
+    const pts = poly.map(pt => (p.placement[0] + pt[0]) + ',' + (p.placement[1] + pt[1])).join(' ');
+    const polyEl = document.createElementNS(NS, 'polygon');
+    polyEl.setAttribute('points', pts);
+    polyEl.setAttribute('fill', p.color + '33');
+    polyEl.setAttribute('stroke', p.color);
+    polyEl.setAttribute('stroke-width', '2');
+    polyEl.setAttribute('stroke-linejoin', 'round');
+    polyEl.setAttribute('cursor', 'pointer');
+    polyEl.addEventListener('click', () => { selectPanel(pi); });
+    polyEl.addEventListener('mouseenter', ev => showTip(ev, p, null, null, null, null, true));
+    polyEl.addEventListener('mousemove', ev => moveTip(ev));
+    polyEl.addEventListener('mouseleave', hideTip);
+    gRoot.appendChild(polyEl);
+
+    // 边锚点
+    p._geom.verts.forEach((v, vi) => {
+      const c = document.createElementNS(NS, 'circle');
+      c.setAttribute('cx', p.placement[0] + v[0]); c.setAttribute('cy', p.placement[1] + v[1]);
+      c.setAttribute('r', 2.6); c.setAttribute('fill', '#ff6b81'); c.setAttribute('opacity', '0.85');
+      gRoot.appendChild(c);
+    });
+  });
+
+  // 标签
+  if (document.getElementById('show-labels').checked) {
+    current.panels.forEach(p => {
+      const poly = panelPolyline(p);
+      let cx = 0, cy = 0;
+      poly.forEach(pt => { cx += pt[0]; cy += pt[1]; });
+      cx /= poly.length; cy /= poly.length;
+      const t = document.createElementNS(NS, 'text');
+      t.setAttribute('x', p.placement[0] + cx); t.setAttribute('y', p.placement[1] + cy);
+      t.setAttribute('fill', '#cfe4ff'); t.setAttribute('font-size', '11');
+      t.setAttribute('font-family', 'var(--mono)'); t.setAttribute('text-anchor', 'middle');
+      t.textContent = p.name;
+      gRoot.appendChild(t);
+    });
+  }
+}
+
+function selectPanel(pi) {
+  document.querySelectorAll('.panel-item').forEach((el, i) => el.classList.toggle('active', i === pi));
+  const p = current.panels[pi];
+  const g = p._geom;
+  let per = 0;
+  g.edgeSamples.forEach(es => { for (let i = 1; i < es.length; i++) per += Math.hypot(es[i][0]-es[i-1][0], es[i][1]-es[i-1][1]); });
+  showTipBox(`panel <b>${p.name}</b><br>edges: ${p.edges.length} · verts: ${g.verts.length} · 周长 ≈ ${per.toFixed(1)}<br>edge types: ${[...new Set(p.edges.map(e=>e.type))].join(' / ')}`);
+  render();
+}
+
+function showTip(ev, obj, x1, y1, x2, y2, isPanel) {
+  tip.style.display = 'block';
+  if (isPanel) {
+    tip.innerHTML = `<b style="color:${obj.color}">${obj.name}</b><br>edges: ${obj.edges.length}`;
+  } else {
+    const dx = x2 - x1, dy = y2 - y1;
+    tip.innerHTML = `stitch <b>${obj.label || ''}</b><br>${obj.a[0]}·edge${obj.a[1]} ⇄ ${obj.b[0]}·edge${obj.b[1]}<br>跨距 √(${dx.toFixed(0)}, ${dy.toFixed(0)})${obj.note ? '<br>注: ' + obj.note : ''}`;
+  }
+  moveTip(ev);
+}
+function showTipBox(html) {
+  tip.style.display = 'block';
+  tip.style.left = '16px'; tip.style.top = '16px';
+  tip.innerHTML = html;
+}
+function moveTip(ev) {
+  const stage = document.getElementById('stage').getBoundingClientRect();
+  tip.style.left = Math.min(ev.clientX - stage.left + 14, stage.width - 220) + 'px';
+  tip.style.top = (ev.clientY - stage.top + 14) + 'px';
+}
+function hideTip() { tip.style.display = 'none'; }
+
+function renderSidebar() {
+  const pl = document.getElementById('panel-list');
+  pl.innerHTML = '';
+  document.getElementById('panel-count').textContent = `(${current.panels.length})`;
+  current.panels.forEach((p, i) => {
+    const d = document.createElement('div');
+    d.className = 'panel-item';
+    d.innerHTML = `<b style="color:${p.color}">${p.name}</b><span>${p.edges.length} edges · ${p.edges.map(e=>e.type).filter((v,idx,arr)=>arr.indexOf(v)===idx).join('+')}</span>`;
+    d.onclick = () => selectPanel(i);
+    pl.appendChild(d);
+  });
+  const sl = document.getElementById('stitch-list');
+  sl.innerHTML = '';
+  document.getElementById('stitch-count').textContent = `(${current.stitches.length})`;
+  current.stitches.forEach((s, i) => {
+    const d = document.createElement('div');
+    d.className = 'stitch-item';
+    d.innerHTML = `${s.label || 'stitch ' + i}<span class="pair">${s.a[0]}·e${s.a[1]} → ${s.b[0]}·e${s.b[1]}</span>`;
+    d.onmouseenter = () => { hoverStitch = i; render(); };
+    d.onmouseleave = () => { hoverStitch = null; render(); };
+    sl.appendChild(d);
+  });
+}
+
+/* 平铺排列：按面积排序后网格摆放 */
+function neatLayout() {
+  const gapX = 24, gapY = 30;
+  let x = 40, y = 40, rowH = 0;
+  current.panels.forEach(p => {
+    const poly = panelPolyline(p);
+    const xs = poly.map(pt => pt[0]), ys = poly.map(pt => pt[1]);
+    const w = Math.max(...xs) - Math.min(...xs), h = Math.max(...ys) - Math.min(...ys);
+    if (x + w > 860) { x = 40; y += rowH + gapY; rowH = 0; }
+    p.placement = [x - Math.min(...xs), y - Math.min(...ys)];
+    x += w + gapX; rowH = Math.max(rowH, h);
+  });
+  panX = 0; panY = 0; scale = 1;
+  render();
+}
+function randomLayout() {
+  current.panels.forEach(p => {
+    p.placement = [60 + Math.random() * 700, 40 + Math.random() * 400];
+  });
+  render();
+}
+
+/* 平移缩放 */
+let dragging = false, lastX = 0, lastY = 0;
+svg.addEventListener('mousedown', e => { dragging = true; lastX = e.clientX; lastY = e.clientY; svg.style.cursor = 'grabbing'; });
+window.addEventListener('mouseup', () => { dragging = false; svg.style.cursor = 'grab'; });
+window.addEventListener('mousemove', e => {
+  if (!dragging) return;
+  panX += e.clientX - lastX; panY += e.clientY - lastY;
+  lastX = e.clientX; lastY = e.clientY;
+  render();
+});
+svg.addEventListener('wheel', e => {
+  e.preventDefault();
+  scale *= e.deltaY < 0 ? 1.08 : 0.93;
+  scale = Math.max(0.4, Math.min(4, scale));
+  render();
+}, { passive: false });
+
+/* 初始化 */
+const sel = document.getElementById('garment-select');
+Object.entries(GARMENTS).forEach(([k, g]) => {
+  const o = document.createElement('option');
+  o.value = k; o.textContent = g.label;
+  sel.appendChild(o);
+});
+sel.onchange = () => loadGarment(sel.value);
+document.getElementById('btn-random').onclick = randomLayout;
+document.getElementById('btn-neat').onclick = neatLayout;
+document.getElementById('show-stitches').onchange = render;
+document.getElementById('show-labels').onchange = render;
+
+loadGarment('tshirt');
+neatLayout();
+</script>
+</body>
+</html>

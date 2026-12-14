@@ -1,0 +1,436 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cloth Sim · XPBD 布料物理仿真</title>
+<style>
+:root {
+  --bg: #101418; --panel: #1a2026; --text: #e8edf2; --muted: #8a99a6;
+  --accent: #4da3ff; --border: rgba(255,255,255,.08);
+  --sans: "PingFang SC", "Microsoft YaHei", sans-serif;
+  --mono: "Cascadia Code", Consolas, monospace;
+}
+* { box-sizing: border-box; margin: 0; }
+body { background: var(--bg); color: var(--text); font-family: var(--sans); overflow: hidden; height: 100vh; display: flex; flex-direction: column; }
+header { padding: 10px 18px; border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 14px; flex-wrap: wrap; background: var(--panel); }
+header h1 { font-size: 15px; font-weight: 600; }
+header .sub { font-size: 12px; color: var(--muted); }
+.controls { margin-left: auto; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.controls button, .controls select {
+  background: #222b33; color: var(--text); border: 1px solid var(--border);
+  border-radius: 6px; padding: 5px 10px; font-size: 12px; cursor: pointer; font-family: var(--sans);
+}
+.controls button:hover { border-color: var(--accent); }
+.controls label { font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 4px; }
+main { flex: 1; display: flex; min-height: 0; }
+#stage { flex: 1; position: relative; }
+#canvas { width: 100%; height: 100%; display: block; }
+aside {
+  width: 280px; border-left: 1px solid var(--border); background: var(--panel);
+  padding: 14px; font-size: 12.5px; overflow-y: auto; flex-shrink: 0;
+}
+aside h2 { font-size: 12px; color: var(--accent); font-family: var(--mono); margin: 14px 0 8px; }
+aside h2:first-child { margin-top: 0; }
+.param { margin-bottom: 10px; }
+.param .row { display: flex; justify-content: space-between; margin-bottom: 2px; }
+.param .val { font-family: var(--mono); }
+.param input[type=range] { width: 100%; accent-color: var(--accent); }
+.stat { display: flex; justify-content:space-between; font-family: var(--mono); font-size: 11.5px; padding: 3px 0; color: var(--muted); }
+.stat b { color: var(--text); font-weight: 400; }
+.hint { background: rgba(77,163,255,.08); border: 1px solid rgba(77,163,255,.2); border-radius: 8px; padding: 10px; font-size: 11.5px; color: var(--muted); line-height: 1.7; }
+footer { padding: 6px 18px; font-size: 11px; color: var(--muted); border-top: 1px solid var(--border); background: var(--panel); font-family: var(--mono); }
+@media (max-width: 900px) { aside { display: none; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>XPBD Cloth Sim</h1>
+  <span class="sub">布料物理仿真 · GarmentCodeData 同款求解器范式的最小实现</span>
+  <div class="controls">
+    <select id="preset">
+      <option value="hang">悬挂布料（两角固定）</option>
+      <option value="drape2">披挂（绕杆）</option>
+      <option value="flag">旗帜（单边固定+风）</option>
+    </select>
+    <button id="btn-reset">重置</button>
+    <label><input type="checkbox" id="show-mesh" checked> 网格</label>
+    <label><input type="checkbox" id="show-stretch" checked> 应力着色</label>
+  </div>
+</header>
+<main>
+  <div id="stage"><canvas id="canvas"></canvas></div>
+  <aside>
+    <h2>PHYSICS · 物理参数</h2>
+    <div class="param"><div class="row"><span>重力 gravity</span><span class="val" id="v-gravity"></span></div><input type="range" id="p-gravity" min="0" max="20" step="0.5"></div>
+    <div class="param"><div class="row"><span>刚度 stiffness</span><span class="val" id="v-stiff"></span></div><input type="range" id="p-stiff" min="0.5" max="10" step="0.1"></div>
+    <div class="param"><div class="row"><span>风力 wind</span><span class="val" id="v-wind"></span></div><input type="range" id="p-wind" min="0" max="6" step="0.1"></div>
+    <div class="param"><div class="row"><span>阻尼 damping</span><span class="val" id="v-damp"></span></div><input type="range" id="p-damp" min="0" max="0.05" step="0.001"></div>
+    <div class="param"><div class="row"><span>迭代 iterations</span><span class="val" id="v-iter"></span></div><input type="range" id="p-iter" min="1" max="12" step="1"></div>
+    <h2>STATS</h2>
+    <div class="stat"><span>粒子</span><b id="s-particles"></b></div>
+    <div class="stat"><span>距离约束</span><b id="s-constraints"></b></div>
+    <div class="stat"><span>顶点速度均值</span><b id="s-vel"></b></div>
+    <div class="stat"><span>平均拉伸率</span><b id="s-stretch"></b></div>
+    <div class="stat"><span>FPS</span><b id="s-fps"></b></div>
+    <h2>HOW TO</h2>
+    <div class="hint">
+      · <b>拖拽</b>布料任意点拉扯<br>
+      · 松开后布料在约束下回弹<br>
+      · 悬停时高亮当前网格三角形<br>
+      · 试试点「披挂」再调大 stiffness<br>
+      · XPBD = 每帧 <code>预测→约束投影→更新</code> 迭代
+    </div>
+  </aside>
+</main>
+<footer>XPBD (Extended Position Based Dynamics) · Macklin &amp; Müller 2016 · 距离约束 + 弯曲约束(对角) + 自碰撞忽略 · 60fps 目标</footer>
+
+<script>
+/* ================================================================
+ * XPBD 布料仿真 —— 最小可交互实现
+ * 范式与 GarmentCodeData 的 Warp XPBD 悬垂一致：
+ *   substep: 预测(半隐式欧拉) → 约束投影(距离约束, Gauss-Seidel 迭代) → 速度更新
+ * ================================================================ */
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+let W = 800, H = 600, DPR = 1;
+
+function resize() {
+  const stage = document.getElementById('stage');
+  DPR = window.devicePixelRatio || 1;
+  W = stage.clientWidth; H = stage.clientHeight;
+  canvas.width = W * DPR; canvas.height = H * DPR;
+  canvas.style.width = W + 'px'; canvas.style.height = H + 'px';
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+window.addEventListener('resize', () => { resize(); });
+
+/* ---------- 物理状态 ---------- */
+const N = 24;                       // 每行粒子数
+let particles = [];                 // {x, y, px, py, vx, vy, invM, pinned}
+let constraints = [];               // {i, j, rest, lambda}  (lambda 用于 XPBD compliance)
+let triangles = [];                 // [i, j, k]
+let S = {
+  gravity: 9.8, stiffness: 3, wind: 0, damping: 0.008, iterations: 6,
+  restLenScale: 1.0
+};
+let dragIdx = -1, hoverIdx = -1;
+let frameCount = 0, lastFpsT = performance.now(), fps = 60;
+
+function buildScene(preset) {
+  particles = []; constraints = []; triangles = [];
+  const spacing = Math.min(W, H) * 0.028;
+  const rows = N, cols = N;
+
+  // 布料网格
+  let ox, oy;
+  if (preset === 'hang')      { ox = W * 0.38; oy = H * 0.10; }
+  else if (preset === 'drape2'){ ox = W * 0.30; oy = H * 0.06; }
+  else                        { ox = W * 0.42; oy = H * 0.12; }
+
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const x = ox + c * spacing * (preset === 'drape2' ? 1 : 1);
+      const y = oy + r * spacing * 0.92;
+      particles.push({ x, y, px: x, py: y, vx: 0, vy: 0, invM: 1, pinned: false });
+    }
+  }
+  const idx = (r, c) => r * cols + c;
+
+  // 结构约束（横+竖）+ 剪切约束（对角，刚度低）
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      if (c < cols - 1) addC(idx(r, c), idx(r, c + 1));
+      if (r < rows - 1) addC(idx(r, c), idx(r + 1, c));
+      if (c < cols - 1 && r < rows - 1) {
+        addC(idx(r, c), idx(r + 1, c + 1), 0.45);
+        addC(idx(r + 1, c), idx(r, c + 1), 0.45);
+      }
+    }
+  }
+  function addC(i, j, stiffMul = 1) {
+    const rest = Math.hypot(particles[i].x - particles[j].x, particles[i].y - particles[j].y);
+    constraints.push({ i, j, rest, stiffMul, lambda: 0 });
+  }
+
+  // 三角形（渲染用）
+  for (let r = 0; r < rows - 1; r++) {
+    for (let c = 0; c < cols - 1; c++) {
+      triangles.push([idx(r, c), idx(r, c + 1), idx(r + 1, c)]);
+      triangles.push([idx(r, c + 1), idx(r + 1, c + 1), idx(r + 1, c)]);
+    }
+  }
+
+  // 固定策略
+  particles.forEach(p => p.pinned = false);
+  if (preset === 'hang') {
+    particles[idx(0, 0)].pinned = true;
+    particles[idx(0, cols - 1)].pinned = true;
+  } else if (preset === 'drape2') {
+    // 绕"杆"披挂：上边缘中间一小段固定在杆上
+    for (let c = Math.floor(cols/2) - 2; c <= Math.floor(cols/2) + 2; c++) {
+      particles[idx(0, c)].pinned = true;
+    }
+  } else {
+    for (let c = 0; c < Math.floor(cols / 3); c++) particles[idx(0, c)].pinned = true;
+    S.wind = 2.2;
+    document.getElementById('p-wind').value = 2.2;
+    document.getElementById('v-wind').textContent = '2.2';
+  }
+  updateStats();
+}
+
+/* ---------- XPBD 求解 ---------- */
+const dt = 1 / 60;
+const compliance = 0.0001;   // XPBD 柔度
+
+function step() {
+  const g = S.gravity * 60;          // px/s² 量级放大（像素坐标系）
+  const windForce = S.wind * 40;
+
+  // 1) 预测（半隐式欧拉）
+  for (const p of particles) {
+    if (p.pinned) { p.px = p.x; p.py = p.y; continue; }
+    p.vx += (windForce * (0.6 + 0.4 * Math.sin(p.y * 0.01 + performance.now() * 0.001))) * dt;
+    p.vy += g * dt;
+    p.vx *= (1 - S.damping);
+    p.vy *= (1 - S.damping);
+    p.px = p.x; p.py = p.y;
+    p.x += p.vx * dt; p.y += p.vy * dt;
+  }
+
+  // 2) 约束投影（Gauss–Seidel，多迭代）
+  const alpha = compliance / (dt * dt);
+  for (let it = 0; it < S.iterations; it++) {
+    for (const c of constraints) {
+      const pi = particles[c.i], pj = particles[c.j];
+      let dx = pj.x - pi.x, dy = pj.y - pi.y;
+      const d = Math.hypot(dx, dy);
+      if (d < 1e-9) continue;
+      // 有效刚度：迭代内衰减（Gauss-Seidel 收敛特性）
+      const k = (S.stiffness * c.stiffMul) / S.iterations * (it + 1) / S.iterations;
+      // XPBD 式 lambda 更新（简化：compliance 与刚度合并）
+      const C = d - c.rest;
+      const w = pi.invM + pj.invM;
+      if (w === 0) continue;
+      const dl = (-C - alpha * c.lambda) / (w + 1e-9);
+      c.lambda += dl;
+      const nx = dx / d, ny = dy / d;
+      const cx = nx * dl * k, cy = ny * dl * k;
+      if (!pi.pinned) { pi.x -= cx * pi.invM; pi.y -= cy * pi.invM; }
+      if (!pj.pinned) { pj.x += cx * pj.invM; pj.y += cy * pj.invM; }
+    }
+  }
+  constraints.forEach(c => c.lambda = 0);
+
+  // 3) 速度更新 + 边界
+  for (const p of particles) {
+    if (p.pinned) continue;
+    p.vx = (p.x - p.px) / dt;
+    p.vy = (p.y - p.py) / dt;
+    // 画布边界
+    if (p.y > H - 4) { p.y = H - 4; p.vy *= -0.25; }
+    if (p.x < 4) { p.x = 4; p.vx *= -0.25; }
+    if (p.x > W - 4) { p.x = W - 4; p.vx *= -0.25; }
+    if (p.y < 4) { p.y = 4; p.vy *= -0.25; }
+  }
+
+  // 拖拽点跟随鼠标（直接投影）
+  if (dragIdx >= 0) {
+    const p = particles[dragIdx];
+    p.x = mouse.x; p.y = mouse.y;
+    p.vx = 0; p.vy = 0;
+  }
+}
+
+/* ---------- 渲染 ---------- */
+function render() {
+  ctx.fillStyle = '#0d1117';
+  ctx.fillRect(0, 0, W, H);
+
+  // 悬挂杆 / 旗杆
+  const preset = document.getElementById('preset').value;
+  if (preset === 'drape2' || preset === 'hang' || preset === 'flag') {
+    ctx.strokeStyle = '#5c6b7a';
+    ctx.lineWidth = 4;
+    if (preset === 'drape2') {
+      ctx.beginPath();
+      const firstPin = particles.find(p => p.pinned);
+      if (firstPin) { ctx.moveTo(firstPin.x - 70, firstPin.y); ctx.lineTo(firstPin.x + 70, firstPin.y); ctx.stroke(); }
+    } else if (preset === 'flag') {
+      const firstPin = particles.find(p => p.pinned);
+      if (firstPin) { ctx.beginPath(); ctx.moveTo(firstPin.x, firstPin.y - 8); ctx.lineTo(firstPin.x, H); ctx.stroke(); }
+    } else {
+      const pins = particles.filter(p => p.pinned);
+      if (pins.length === 2) {
+        [pins[0], pins[1]].forEach(p => {
+          ctx.beginPath(); ctx.arc(p.x, p.y, 4.5, 0, Math.PI * 2);
+          ctx.fillStyle = '#ff6b81'; ctx.fill();
+        });
+      }
+    }
+  }
+
+  // 三角形填充（应力着色：按当前长度/静息长度）
+  const showStretch = document.getElementById('show-stretch').checked;
+  if (showStretch) {
+    for (const [a, b, c] of triangles) {
+      const pa = particles[a], pb = particles[b], pc = particles[c];
+      const stretch = (Math.hypot(pb.x - pa.x, pb.y - pa.y) + Math.hypot(pc.x - pb.x, pc.y - pb.y)) / 2;
+      const rest = constraints.length ? constraints.find(cc => cc.i === a && cc.j === b) : null;
+      let ratio = 1;
+      // 就近取对角元约束作 rest 参考
+      ratio = stretch / (N_spacing());
+      const rr = Math.max(0, Math.min(1, (ratio - 0.92) / 0.16));
+      const col = `rgba(${Math.round(70 + rr * 185)}, ${Math.round(160 - rr * 80)}, ${Math.round(255 - rr * 160)}, 0.55)`;
+      ctx.fillStyle = col;
+      ctx.beginPath();
+      ctx.moveTo(pa.x, pa.y); ctx.lineTo(pb.x, pb.y); ctx.lineTo(pc.x, pc.y);
+      ctx.closePath();
+      ctx.fill();
+    }
+  }
+
+  // 网格线
+  if (document.getElementById('show-mesh').checked) {
+    ctx.strokeStyle = 'rgba(255,255,255,0.16)';
+    ctx.lineWidth = 0.7;
+    ctx.beginPath();
+    for (const c of constraints) {
+      const pi = particles[c.i], pj = particles[c.j];
+      // 只画结构约束（stiffMul=1 的横竖线）
+      if (c.stiffMul < 1) continue;
+      ctx.moveTo(pi.x, pi.y); ctx.lineTo(pj.x, pj.y);
+    }
+    ctx.stroke();
+  }
+
+  // 高亮粒子
+  if (hoverIdx >= 0) {
+    const p = particles[hoverIdx];
+    ctx.beginPath(); ctx.arc(p.x, p.y, 6, 0, Math.PI * 2);
+    ctx.fillStyle = '#ffd166'; ctx.fill();
+  }
+  if (dragIdx >= 0) {
+    const p = particles[dragIdx];
+    ctx.beginPath(); ctx.arc(p.x, p.y, 7, 0, Math.PI * 2);
+    ctx.strokeStyle = '#ff6b81'; ctx.lineWidth = 2.5; ctx.stroke();
+  }
+}
+
+function N_spacing() {
+  const idx = (r, c) => r * N + c;
+  const a = particles[0], b = particles[1];
+  if (!a || !b) return 1;
+  return Math.hypot(b.x - a.x, b.y - a.y) || 1;
+}
+
+/* ---------- 交互 ---------- */
+const mouse = { x: 0, y: 0, down: false };
+canvas.addEventListener('mousemove', e => {
+  const r = canvas.getBoundingClientRect();
+  mouse.x = e.clientX - r.left; mouse.y = e.clientY - r.top;
+  hoverIdx = nearestParticle(mouse.x, mouse.y, 30);
+  if (mouse.down) {
+    if (dragIdx < 0) dragIdx = nearestParticle(mouse.x, mouse.y, 60);
+    if (dragIdx >= 0) { particles[dragIdx].pinned = true; }
+  }
+});
+canvas.addEventListener('mousedown', e => { mouse.down = true; });
+window.addEventListener('mouseup', () => {
+  mouse.down = false;
+  if (dragIdx >= 0) {
+    // 恢复非固定状态（除非场景原本固定它）
+    const preset = document.getElementById('preset').value;
+    const idx = dragIdx;
+    particles[idx].pinned = originalPinned(idx);
+    dragIdx = -1;
+  }
+});
+function originalPinned(i) {
+  // 依据 preset 计算该点初始是否固定
+  const preset = document.getElementById('preset').value;
+  const cols = N, r = Math.floor(i / cols), c = i % cols;
+  if (preset === 'hang') return (r === 0 && (c === 0 || c === cols - 1));
+  if (preset === 'drape2') return (r === 0 && Math.abs(c - Math.floor(cols/2)) <= 2);
+  if (preset === 'flag') return (r === 0 && c < Math.floor(cols / 3));
+  return false;
+}
+function nearestParticle(x, y, maxDist) {
+  let best = -1, bd = maxDist * maxDist;
+  particles.forEach((p, i) => {
+    const d = (p.x - x) ** 2 + (p.y - y) ** 2;
+    if (d < bd) { bd = d; best = i; }
+  });
+  return best;
+}
+
+/* ---------- 主循环 & 面板 ---------- */
+function loop() {
+  step();
+  render();
+  frameCount++;
+  const now = performance.now();
+  if (now - lastFpsT > 500) {
+    fps = Math.round(frameCount / ((now - lastFpsT) / 1000));
+    frameCount = 0; lastFpsT = now;
+    document.getElementById('s-fps').textContent = fps + ' fps';
+    updateStats();
+  }
+  requestAnimationFrame(loop);
+}
+
+function updateStats() {
+  document.getElementById('s-particles').textContent = particles.length;
+  document.getElementById('s-constraints').textContent = constraints.length;
+}
+
+let stretchAcc = 0;
+setInterval(() => {
+  if (!constraints.length) return;
+  let s = 0, cnt = 0;
+  for (const c of constraints) {
+    const pi = particles[c.i], pj = particles[c.j];
+    if (!pi || !pj) continue;
+    s += Math.hypot(pj.x - pi.x, pj.y - pi.y) / c.rest; cnt++;
+  }
+  document.getElementById('s-stretch').textContent = (s / cnt).toFixed(4);
+  let v = 0;
+  particles.forEach(p => { v += Math.hypot(p.vx, p.vy); });
+  document.getElementById('s-vel').textContent = (v / particles.length).toFixed(1) + ' px/s';
+}, 300);
+
+/* 参数绑定 */
+const PB = [
+  ['gravity', 'v-gravity', 'p-gravity', v => v.toFixed(1)],
+  ['stiffness', 'v-stiff', 'p-stiff', v => v.toFixed(1)],
+  ['wind', 'v-wind', 'p-wind', v => v.toFixed(1)],
+  ['damping', 'v-damp', 'p-damp', v => v.toFixed(3)],
+  ['iterations', 'v-iter', 'p-iter', v => v + '×']
+];
+PB.forEach(([key, vid, pid, fmt]) => {
+  const inp = document.getElementById(pid), val = document.getElementById(vid);
+  inp.value = S[key];
+  val.textContent = fmt(S[key]);
+  inp.addEventListener('input', () => {
+    S[key] = parseFloat(inp.value);
+    val.textContent = fmt(S[key]);
+  });
+});
+
+document.getElementById('preset').onchange = () => {
+  S.wind = 0;
+  document.getElementById('p-wind').value = 0;
+  document.getElementById('v-wind').textContent = '0.0';
+  buildScene(document.getElementById('preset').value);
+};
+document.getElementById('btn-reset').onclick = () => buildScene(document.getElementById('preset').value);
+document.getElementById('show-mesh').onchange = render;
+document.getElementById('show-stretch').onchange = render;
+
+resize();
+buildScene('hang');
+loop();
+</script>
+</body>
+</html>
